@@ -18,32 +18,101 @@ fn strip_outer_quotes(s: &str) -> &str {
     }
 }
 
-/// Refuse obvious system directories: drive roots, Windows, Program Files, and
-/// user-profile infrastructure such as `AppData` or `Roaming` itself.
+/// Refuse directories we must never recursively delete: the OS tree, drive
+/// roots, shared component trees, and user-profile shell folders. Errs on the
+/// side of refusing — a missed leftover is acceptable, deleting the wrong thing
+/// is not.
 pub fn is_protected(path: &Path) -> bool {
-    let Some(norm) = path.to_str().map(|s| s.replace('/', "\\").to_lowercase()) else {
-        return false;
+    // If we cannot even read the path, do not delete it.
+    let Some(raw) = path.to_str() else {
+        return true;
     };
+    let norm = raw.replace('/', "\\");
     let norm = norm.trim_end_matches('\\');
     if norm.is_empty() || norm.len() <= 2 {
         return true;
     }
-    const ROOTS: [&str; 3] = ["windows", "program files", "program files (x86)"];
-    let mut parts = norm.split('\\');
-    let _drive = parts.next();
-    let first = parts.next().unwrap_or("");
-    if ROOTS.contains(&first) && parts.next().is_none() {
+
+    let mut parts = norm.split('\\').filter(|p| !p.is_empty());
+    let Some(_drive) = parts.next() else {
+        return true;
+    };
+    let rest: Vec<String> = parts.map(str::to_lowercase).collect();
+    if rest.is_empty() {
         return true;
     }
+    // Never anything at the top level of a drive (`C:\Windows`, `C:\ProgramData`,
+    // `C:\Users`, `D:\SteamLibrary`, ...).
+    if rest.len() == 1 {
+        return true;
+    }
+    // The OS tree is entirely off limits, at any depth (`C:\Windows\system32`).
+    const NEVER_TOP: [&str; 5] = [
+        "windows",
+        "system32",
+        "syswow64",
+        "$recycle.bin",
+        "system volume information",
+    ];
+    if NEVER_TOP.contains(&rest[0].as_str()) {
+        return true;
+    }
+    // Shared component trees are owned by many programs, not one.
+    if rest.iter().any(|p| p == "common files") {
+        return true;
+    }
+    // Shared game-library roots: `...\steamapps\common` holds every game.
+    if rest.last().is_some_and(|p| p == "common") && rest.iter().any(|p| p == "steamapps") {
+        return true;
+    }
+    // A vendor-wide directory directly under `Program Files` must never be
+    // removed on behalf of one product. Deleting inside a shared vendor tree is
+    // refused at any depth (`Program Files (x86)\Microsoft\Edge\Application`,
+    // `Program Files\AMD\CIM\BIN64`), because those trees hold several
+    // components. A product folder at the top level (`\7-Zip`, `\VideoLAN\VLC`)
+    // is still allowed.
+    if matches!(rest[0].as_str(), "program files" | "program files (x86)")
+        && rest.len() >= 2
+    {
+        const SHARED: [&str; 12] = [
+            "amd",
+            "intel",
+            "nvidia",
+            "microsoft",
+            "microsoft office",
+            "windowsapps",
+            "common files",
+            "apple",
+            "google",
+            "mozilla",
+            "windows defender",
+            "reference assemblies",
+        ];
+        const VENDOR_PREFIXES: [&str; 8] = [
+            "microsoft",
+            "mozilla",
+            "apple",
+            "google",
+            "intel",
+            "nvidia",
+            "adobe",
+            "common files",
+        ];
+        if SHARED.contains(&rest[1].as_str())
+            || VENDOR_PREFIXES.iter().any(|v| rest[1].starts_with(v))
+        {
+            return true;
+        }
+    }
+
     // Inside a user profile: block the profile root and the shell folders
     // themselves (`...\Users\bob`, `...\AppData\Roaming`, `...\Temp`, ...).
     // Programs legitimately live one level deeper, e.g. `...\Roaming\Vendor\App`.
-    if first == "users" || first == "user" {
-        let rest: Vec<&str> = parts.collect();
-        if rest.len() <= 1 {
+    if rest[0] == "users" || rest[0] == "user" {
+        if rest.len() <= 2 {
             return true;
         }
-        let tail = rest[1..].join("\\");
+        let tail = rest[2..].join("\\");
         const SHELL: [&str; 12] = [
             "appdata",
             "appdata\\roaming",
@@ -167,6 +236,48 @@ mod tests {
             r"C:\Users\bob\Downloads",
         ] {
             assert!(is_protected(Path::new(p)), "{p} should be protected");
+        }
+    }
+
+    /// Every case here was found by auditing the real installed-program list.
+    /// Deleting any of them would damage unrelated software or the OS.
+    #[test]
+    fn blocks_dangerous_trees_found_in_audit() {
+        for p in [
+            // Intel network drivers report `C:\Windows\system32` as InstallLocation.
+            r"C:\Windows\system32",
+            r"C:\Windows\System32\drivers",
+            r"C:\Windows\SysWOW64",
+            // Apple Mobile Device Support lives in a shared component tree.
+            r"C:\Program Files\Common Files\Apple\Mobile Device Support",
+            r"C:\Program Files (x86)\Common Files\Apple",
+            // Two Office entries both report the whole Office tree.
+            r"C:\Program Files\Microsoft Office",
+            r"C:\Program Files\Microsoft SQL Server",
+            r"C:\Program Files (x86)\Mozilla Maintenance Service",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application",
+            // Drive-root children are never a single product.
+            r"C:\ProgramData",
+            r"C:\Users",
+            // A shared game library root holds every installed game.
+            r"D:\SteamLibrary\steamapps\common",
+        ] {
+            assert!(is_protected(Path::new(p)), "{p} should be protected");
+        }
+    }
+
+    #[test]
+    fn allows_real_product_folders() {
+        for p in [
+            r"C:\Program Files\7-Zip",
+            r"C:\Program Files\Git",
+            r"C:\Program Files\Ablaze Floorp",
+            r"C:\Program Files (x86)\ASIO4ALL v2",
+            r"C:\Program Files\VideoLAN\VLC",
+            r"C:\Users\bob\AppData\Local\Programs\LocalSend",
+            r"D:\SteamLibrary\steamapps\common\MalodyV",
+        ] {
+            assert!(!is_protected(Path::new(p)), "{p} should be allowed");
         }
     }
 

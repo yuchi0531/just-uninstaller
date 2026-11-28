@@ -197,7 +197,9 @@ impl Matcher {
     }
 
     /// Folder names: exact (case-insensitive) match against the raw name, the
-    /// sanitized name, or the sanitized *folder* name (same normalization).
+    /// sanitized name, or the sanitized *folder* name. A bare one-word folder
+    /// name never matches unless it is distinctive (>= 6 chars), so a program
+    /// called "Google Chrome" cannot claim the shared `Google` directory.
     fn matches_folder(&self, name: &str) -> bool {
         if !self.has_name() {
             return false;
@@ -211,6 +213,34 @@ impl Matcher {
         }
         let (f_spaced, f_compact) = normalize(name);
         f_spaced == self.name_spaced || f_compact == self.name_compact
+    }
+
+    /// True when `name` is too generic to identify a program's own folder:
+    /// a single word, or a known shared vendor/infrastructure name.
+    fn is_generic_folder(name: &str) -> bool {
+        let n = name.trim().to_lowercase();
+        let words = n.split_whitespace().count();
+        const SHARED: [&str; 18] = [
+            "google",
+            "microsoft",
+            "apple",
+            "mozilla",
+            "adobe",
+            "intel",
+            "nvidia",
+            "amd",
+            "realtek",
+            "oracle",
+            "java",
+            "packages",
+            "package cache",
+            "programs",
+            "temp",
+            "cache",
+            "common files",
+            "windowsapps",
+        ];
+        SHARED.contains(&n.as_str()) || (words == 1 && n.chars().count() < 6)
     }
 
     /// Registry key names: must match the *program* name (or its `.exe`-less
@@ -250,9 +280,12 @@ impl Matcher {
         self.words.iter().any(|w| n.contains(w.as_str()))
     }
 
-    /// The sanitized program name, used for service matching (>= 4 chars only).
+    /// The sanitized program name, used for service matching. Requires >= 5
+    /// chars because shorter tokens match unrelated services (`line` is inside
+    /// `xldr_BlueArchiveOnline`).
     fn service_token(&self) -> Option<&str> {
-        (self.name_compact.chars().count() >= 4).then_some(self.name_compact.as_str())
+        let compact = self.name_compact.as_str();
+        (compact.chars().count() >= 5).then_some(compact)
     }
 }
 
@@ -287,17 +320,33 @@ const DENY_LEAVES: [&str; 22] = [
     "java",
 ];
 
-/// A registry target must never be a root or a dangerous tree.
+/// A registry target must never be a root, a shared vendor tree, or a system
+/// key. Deleting one of these would unregister other products too.
 fn is_safe_target(path: &str) -> bool {
     let parts: Vec<&str> = path.split('\\').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 {
+    if parts.len() < 3 {
+        // `SOFTWARE\<Vendor>` alone is a vendor-wide tree, never one product.
         return false;
     }
     let leaf = parts[parts.len() - 1].trim().to_lowercase();
     if leaf.len() < 2 {
         return false;
     }
-    !DENY_LEAVES.contains(&leaf.as_str())
+    if DENY_LEAVES.contains(&leaf.as_str()) {
+        return false;
+    }
+    // Never touch the OS/vendor infrastructure areas at any depth.
+    let lowered: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
+    const DENY_ANY: [&str; 7] = [
+        "microsoft",
+        "windows",
+        "classes",
+        "clients",
+        "policies",
+        "wow6432node",
+        "installer",
+    ];
+    !lowered.iter().any(|p| DENY_ANY.contains(&p.as_str()))
 }
 
 // ---------------------------------------------------------------------------
@@ -334,15 +383,15 @@ fn lower_path(s: &str) -> String {
 
 // --- folders ---------------------------------------------------------------
 
-/// Fixed, small list of install-root directories to probe (immediate children only).
+/// Fixed, small list of install-root directories to probe (immediate children
+/// only). Deliberately excludes bare `%APPDATA%`, `%LOCALAPPDATA%` and
+/// `%PROGRAMDATA%`: their children are shared vendor/infrastructure folders, and
+/// a name match there would delete another program's data.
 fn folder_roots() -> Vec<PathBuf> {
-    const SPECS: [(&str, Option<&str>); 6] = [
+    const SPECS: [(&str, Option<&str>); 3] = [
         ("ProgramFiles", None),
         ("ProgramFiles(x86)", None),
         ("LOCALAPPDATA", Some("Programs")),
-        ("LOCALAPPDATA", None),
-        ("APPDATA", None),
-        ("PROGRAMDATA", None),
     ];
 
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -373,6 +422,22 @@ fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// True when `candidate` is the same directory as `real` or contains it, i.e.
+/// deleting `candidate` would also remove the program's actual install folder.
+fn is_same_or_child(candidate: &Path, real: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let (c, r) = (norm(candidate), norm(real));
+    if c == r {
+        return true;
+    }
+    r.strip_prefix(&c).is_some_and(|rest| rest.starts_with('\\'))
 }
 
 fn scan_folders(entry: &AppEntry, matcher: &Matcher) -> Vec<Leftover> {
@@ -406,11 +471,19 @@ fn scan_folders(entry: &AppEntry, matcher: &Matcher) -> Vec<Leftover> {
                 continue;
             }
             let name = dir_entry.file_name().to_string_lossy().to_string();
-            if !matcher.matches_folder(&name) {
+            if !matcher.matches_folder(&name) || Matcher::is_generic_folder(&name) {
                 continue;
             }
             let path = dir_entry.path();
             if crate::action::is_protected(&path) {
+                continue;
+            }
+            // A probe-root child may be a shared parent containing the real
+            // product folder (`Local\Programs\<App>`). Only accept it as the
+            // program's own directory when the program does not live deeper.
+            if let Some(real) = entry.directory()
+                && !is_same_or_child(&path, Path::new(real))
+            {
                 continue;
             }
             let Some(full) = path.to_str().map(str::to_string) else {
@@ -620,7 +693,7 @@ fn scan_services(matcher: &Matcher) -> Vec<Leftover> {
         }
         let lower = name.to_lowercase();
         let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-        if !compact.contains(token) {
+        if !compact.starts_with(token) {
             continue;
         }
         out.push(Leftover {
@@ -838,5 +911,74 @@ mod tests {
         assert!(!is_safe_target("SOFTWARE\\Microsoft"));
         assert!(!is_safe_target("SOFTWARE\\WOW6432Node"));
         assert!(is_safe_target("SOFTWARE\\Vendor\\App"));
+    }
+
+    /// The core safety invariant: no folder offered for deletion may contain any
+    /// *other* installed program's directory. This is what prevents "force
+    /// remove" from taking unrelated software with it.
+    #[test]
+    fn no_candidate_contains_another_programs_folder() {
+        let entries = crate::scan::scan();
+        let installs: Vec<String> = entries
+            .iter()
+            .filter_map(|e| e.directory().map(lower_path))
+            .collect();
+
+        let mut checked = 0;
+        for entry in &entries {
+            let own = entry.directory().map(lower_path);
+            for item in scan(entry) {
+                if item.kind != Kind::Folder {
+                    continue;
+                }
+                let target = lower_path(&item.target);
+                for other in &installs {
+                    if Some(other.as_str()) == own.as_deref() || other == &target {
+                        continue;
+                    }
+                    // `other` lives inside the folder we would delete.
+                    if other
+                        .strip_prefix(&target)
+                        .is_some_and(|rest| rest.starts_with('\\'))
+                    {
+                        panic!(
+                            "deleting '{}' for '{}' would also delete '{}'",
+                            item.target, entry.name, other
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected some folder candidates to audit");
+    }
+
+    /// Manual audit helper: dumps every candidate the app would offer to delete
+    /// for every installed program. Run with:
+    /// `cargo test audit_all -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn audit_all() {
+        for entry in crate::scan::scan() {
+            let items = scan(&entry);
+            if items.is_empty() {
+                continue;
+            }
+            println!("\n### {} [{}]", entry.name, entry.publisher);
+            for it in items {
+                let protected = match it.kind {
+                    Kind::Folder => crate::action::is_protected(Path::new(&it.target)),
+                    Kind::Registry => !is_safe_target(&it.target),
+                    Kind::Service => false,
+                };
+                println!(
+                    "  {}{} {}  <{}>",
+                    if protected { "!!PROTECTED!! " } else { "" },
+                    it.kind.label(),
+                    it.target,
+                    it.size.map(crate::model::human_size).unwrap_or_default()
+                );
+            }
+        }
     }
 }
