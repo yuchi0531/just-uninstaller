@@ -1,0 +1,23 @@
+[package]
+name = "just-uninstaller"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Geek Uninstaller alternative"
+
+[[bin]]
+name = "just-uninstaller"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.37"
+egui_extras = { version = "0.37.0", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_System_Threading", "Win32_Security"] }
+winreg = "0.56.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
