@@ -6,7 +6,7 @@ Electron や WebView は使っていません。純 Rust + egui の即時モー�
 
 ## 特徴
 
-- **単一バイナリ** — `just-uninstaller.exe` 1 ファイル（約 4.8 MB）。VC ランタイム不要で、コピーするだけで動きます
+- **単一バイナリ** — `just.exe` 1 ファイル（約 4.8 MB）。VC ランタイム不要で、コピーするだけで動きます
 - **軽量・高密度** — Web 系 UI なし。PC 向けの詰まったテーブル表示
 - **一覧** — レジストリの HKLM 64bit / HKLM 32bit / HKCU の 3 ビューを横断して取得。名前・バージョン・発行元・サイズ・インストール日・種類を表示し、絞り込み検索ができます
 - **アンインストール** — `UninstallString` / `QuietUninstallString` を起動
@@ -20,13 +20,17 @@ Electron や WebView は使っていません。純 Rust + egui の即時モー�
 - Windows 10 / 11 (x64)
 - ビルドには Rust 1.85 以降（edition 2024）と MSVC ツールチェーン
 
+## ダウンロード
+
+[Releases](https://github.com/yuchi0531/just-uninstaller/releases) から `just.exe` を取得してください。インストール作業は不要で、そのまま実行できます。
+
 ## ビルド
 
 ```sh
 cargo build --release
 ```
 
-`target/release/just-uninstaller.exe` が生成されます。
+`target/release/just.exe` が生成されます。
 
 `.cargo/config.toml` で `+crt-static` を指定しているため、C ランタイムは静的リンクされます。生成物の依存 DLL は OS 標準のみ（kernel32, user32, opengl32 など）です。
 

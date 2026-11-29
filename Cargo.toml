@@ -9,7 +9,7 @@ repository = "https://github.com/yuchi0531/just-uninstaller"
 readme = "README.md"
 
 [[bin]]
-name = "just-uninstaller"
+name = "just"
 path = "src/main.rs"
 
 [dependencies]
