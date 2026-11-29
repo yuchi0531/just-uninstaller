@@ -2,7 +2,11 @@
 name = "just-uninstaller"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Lightweight Geek Uninstaller alternative"
+license = "MIT"
+repository = "https://github.com/yuchi0531/just-uninstaller"
+readme = "README.md"
 
 [[bin]]
 name = "just-uninstaller"
